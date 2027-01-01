@@ -17,6 +17,15 @@ jobs:
           command: |
             set -euo pipefail
             git -C device submodule update --init --recursive
+            SHENGUFS_SHA=cff9525cb7e81c43ba59a12f349d50685634f02f
+            git -C device/drivers/ShengUfs fetch origin "$SHENGUFS_SHA"
+            git -C device/drivers/ShengUfs checkout --detach "$SHENGUFS_SHA"
+            test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = "$SHENGUFS_SHA"
+            grep -n 'unixnu' device/drivers/ShengUfs/RootLayout.h
+            git -C device add drivers/ShengUfs
+            git -C device -c user.name='CircleCI' -c user.email='circleci@localhost' commit -m 'Bump ShengUfs for dual-boot unixnu partition'
+            git -C device ls-tree HEAD drivers/ShengUfs | grep -q "$SHENGUFS_SHA"
+            test "$(git -C device/drivers/ShengUfs rev-parse HEAD)" = "$SHENGUFS_SHA"
             eval "$(python3 - device/configs/companion-pins.toml \<<'PY'
             import re, shlex, sys
             from pathlib import Path
