@@ -1,0 +1,129 @@
+version: 2.1
+jobs:
+  package:
+    macos:
+      xcode: "26.6"
+    resource_class: m4pro.medium
+    environment:
+      HOMEBREW_NO_AUTO_UPDATE: "1"
+      UNIXNU_UNIQUE_CHIP_ID: "00000001"
+      UNIXNU_DATA_GIB: "142"
+      UNIXNU_LAB_PASSWORD: "password"
+    steps:
+      - checkout:
+          path: device
+      - run:
+          name: submodules and companions
+          command: |
+            set -euo pipefail
+            git -C device submodule update --init --recursive
+            eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+            import re, shlex, sys
+            from pathlib import Path
+            text = Path(sys.argv[1]).read_text(encoding='utf-8')
+            pins = {}
+            try:
+                import tomllib
+                data = tomllib.loads(text)
+                for key in ('unixnu', 'nativemetal', 'uefi'):
+                    pins[key] = data['companion'][key]['commit']
+            except ModuleNotFoundError:
+                sec = None
+                for raw in text.splitlines():
+                    line = raw.split('#', 1)[0].strip()
+                    if not line:
+                        continue
+                    m = re.match(r'^\[companion\.([a-z0-9_]+)\]$', line)
+                    if m:
+                        sec = m.group(1); continue
+                    m = re.match(r'^commit\s*=\s*"([0-9a-fA-F]{40})"$', line)
+                    if sec and m:
+                        pins[sec] = m.group(1)
+            for key in ('unixnu', 'nativemetal', 'uefi'):
+                sha = pins.get(key, '')
+                if not re.fullmatch(r'[0-9a-f]{40}', sha):
+                    raise SystemExit(f'Invalid pin {key}: {sha!r}')
+                print(f'PIN_{key.upper()}={shlex.quote(sha)}')
+            PY
+            )"
+            git clone https://github.com/UniXNU/UniXNU.git UniXNU
+            git -C UniXNU checkout "$PIN_UNIXNU"
+            git -C UniXNU submodule update --init --recursive
+            sed -i '' 's/31f953f472bc6c06a0483585583283a7fb3ff2ce/cff9525cb7e81c43ba59a12f349d50685634f02f/' UniXNU/components.toml
+            grep -A2 'id = "ShengUfs"' UniXNU/components.toml
+            git clone https://github.com/UniXNU/NativeMetal.git NativeMetal
+            git -C NativeMetal checkout "$PIN_NATIVEMETAL"
+            git clone https://github.com/UniXNU/uefi-sheng.git uefi-sheng
+            git -C uefi-sheng checkout "$PIN_UEFI"
+      - run:
+          name: select Xcode
+          command: |
+            set -euo pipefail
+            XCODE_DEV=""
+            if [ -d "/Applications/Xcode_26.6.app/Contents/Developer" ]; then
+              XCODE_DEV="/Applications/Xcode_26.6.app/Contents/Developer"
+            else
+              LATEST_26=$(ls -d /Applications/Xcode_26.*.app 2>/dev/null | sort -V | tail -n 1 || true)
+              if [ -n "$LATEST_26" ]; then XCODE_DEV="$LATEST_26/Contents/Developer";
+              elif [ -d "/Applications/Xcode.app/Contents/Developer" ]; then XCODE_DEV="/Applications/Xcode.app/Contents/Developer"; fi
+            fi
+            [ -n "$XCODE_DEV" ] || { echo "No Xcode found"; ls /Applications; exit 1; }
+            echo "export DEVELOPER_DIR=$XCODE_DEV" >> "$BASH_ENV"
+            DEVELOPER_DIR="$XCODE_DEV" xcodebuild -version
+            DEVELOPER_DIR="$XCODE_DEV" xcrun --sdk iphoneos --show-sdk-version
+      - run:
+          name: tools
+          command: |
+            set -euo pipefail
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup blacktop/tap/ipsw unifdef zstd openssl@3 glslang
+            LLVM_PREFIX=$(brew --prefix llvm); LLD_PREFIX=$(brew --prefix lld); BISON_PREFIX=$(brew --prefix bison)
+            echo "export PATH=$HOME/.cargo/bin:$BISON_PREFIX/bin:\$PATH" >> "$BASH_ENV"
+            TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"; mkdir -p "$TOOLCHAIN_DIR"
+            for name in clang llvm-lib llvm-rc llvm-nm llvm-objcopy; do ln -sf "$LLVM_PREFIX/bin/$name" "$TOOLCHAIN_DIR/$name"; done
+            ln -sf "$LLD_PREFIX/bin/lld-link" "$TOOLCHAIN_DIR/lld-link"
+            echo "export CLANG_BIN=$TOOLCHAIN_DIR/" >> "$BASH_ENV"
+            echo "export NATIVE_METAL_DIR=$(pwd)/NativeMetal" >> "$BASH_ENV"
+            echo "export UNIXNU_NATIVEMETAL_DIR=$(pwd)/NativeMetal" >> "$BASH_ENV"
+            RUST_CHANNEL="stable"
+            if [ -f "NativeMetal/rust-toolchain.toml" ]; then
+              PARSED=$(python3 -c "import tomllib,pathlib; print(tomllib.loads(pathlib.Path('NativeMetal/rust-toolchain.toml').read_text()).get('toolchain',{}).get('channel','stable'))")
+              [ -n "$PARSED" ] && RUST_CHANNEL="$PARSED"
+            fi
+            rustup toolchain install "$RUST_CHANNEL" --profile minimal --component rust-src
+            rustup default "$RUST_CHANNEL"
+            export PATH="$HOME/.cargo/bin:$BISON_PREFIX/bin:$PATH"
+            ok=1
+            for t in clang xcodebuild make git ninja cmake dtc fdtget fdtput aea compression_tool mformat mcopy ipsw unifdef zstd; do
+              command -v "$t" >/dev/null || { echo "missing tool: $t"; ok=0; }
+            done
+            for t in lld-link llvm-lib llvm-rc llvm-nm llvm-objcopy; do
+              [ -x "$TOOLCHAIN_DIR/$t" ] || { echo "missing LLVM tool: $t"; ok=0; }
+            done
+            [ "$ok" = 1 ]
+      - run:
+          name: package
+          command: |
+            set -euo pipefail
+            cd device
+            scripts/package.sh --os macos --page-size 16k --ram all --gpu-backend native --unixnu ../UniXNU --uefi ../uefi-sheng --init-data
+          no_output_timeout: 60m
+      - run:
+          name: collect artifacts
+          command: |
+            set -euo pipefail
+            WORK=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+            mkdir -p artifacts/images artifacts/seed
+            cp "$WORK"/boot/boot*.img artifacts/images/
+            cp "$WORK/payload/payload.img" artifacts/images/
+            cp "$WORK/kernel/kernel.macho" artifacts/images/
+            cp "$WORK/package.manifest.json" artifacts/images/
+            cp "$WORK/runtime/data.dbr" artifacts/seed/
+            cp "$WORK/runtime/inputs.json" artifacts/seed/ || true
+            ls -lh artifacts/images artifacts/seed
+          when: always
+      - store_artifacts:
+          path: artifacts
+workflows:
+  build:
+    jobs:
+      - package
