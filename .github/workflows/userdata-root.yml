@@ -1,0 +1,112 @@
+# userdata-root.img 云端构建（小米平板 6S Pro / sheng 双系统）
+# 用法：把本文件放进 Fork 的 .github/workflows/userdata-root.yml，
+# 在 Actions 页手动 Run workflow。产物分卷上传到一个 draft release，
+# 下载拼回后请删除该 draft release（内含苹果系统镜像，不要公开）。
+#
+# 原理（已核查官方代码，UniXNU 固定提交 114d5fa7）：
+# - 官方 package workflow 不产出 userdata-root.img，必须单独构建。
+# - ./unixnu build userdata 支持 --ipsw 传 https URL：只用 HTTP range
+#   按需取 OS / Cryptex1,SystemOS / Cryptex1,AppOS 三个组件，
+#   不下载 27.2GB 全量 IPSW（scripts/unixnu/ipsw.py RangeFile）。
+# - OS 与 SystemOS 组件是 .dmg.aea，官方 decrypt_aea() 在非 macOS 上
+#   直接报错，必须用 macOS /usr/bin/aea + blacktop ipsw 工具取钥匙，
+#   所以只能跑 macos runner，Linux/Windows 都不行。
+# - 产物 raw 约 16.4GiB，转 Android sparse 后分卷（每卷 <2GiB，
+#   GitHub Release 单文件上限），draft release 无总大小限制且不公开；
+#   不用 artifact 是因为免费账号 artifact 存储额度只有 500MB。
+name: userdata-root
+
+on:
+  workflow_dispatch:
+    inputs:
+      ipsw_url:
+        description: "Apple IPSW URL (official CDN; range-fetched, not fully downloaded)"
+        type: string
+        default: "https://updates.cdn-apple.com/2026FallSeed/53df7654-4865-4259-8dae-30177b76f104/UniversalMac_27.3_26C5035r_Restore.ipsw"
+      unixnu_ref:
+        description: "UniXNU core commit (companion-pins pinned)"
+        type: string
+        default: "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
+
+permissions:
+  contents: write   # 创建 draft release 上传分卷；不需要时改回 read 并删掉上传步骤
+
+concurrency:
+  group: userdata-root-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      IPSW_URL: ${{ inputs.ipsw_url }}
+    steps:
+      - name: Checkout device repo (this fork)
+        uses: actions/checkout@v4
+        with:
+          path: device
+
+      - name: Checkout UniXNU core at pinned commit
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/UniXNU
+          ref: ${{ inputs.unixnu_ref }}
+          path: UniXNU
+
+      - name: Disk check and cleanup
+        run: |
+          df -h /System/Volumes/Data || df -h /
+          FREE_GB=$(df -g /System/Volumes/Data 2>/dev/null | awk 'NR==2 {print $4}')
+          echo "free GB: ${FREE_GB:-unknown}"
+          # 峰值估算：组件缓存 aea+解密后 dmg 约 2x16GB + raw 16.4GiB + sparse，
+          # 需要 70GB 以上空闲；GitHub 文档只保证 14GB，实测 macos-26 约 100GB，
+          # 不够就删模拟器/Android SDK/多余 Xcode 腾地方（删的都是预装工具）。
+          if [ -n "$FREE_GB" ] && [ "$FREE_GB" -lt 70 ]; then
+            sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
+                        ~/Library/Android /usr/local/lib/android || true
+            ls /Applications | grep -i xcode || true
+            df -h /System/Volumes/Data || df -h /
+          fi
+
+      - name: Install ipsw tool (AEA key fetch)
+        run: brew install blacktop/tap/ipsw
+
+      - name: Dry run (range-fetch manifest only, check sizes and pins)
+        working-directory: UniXNU
+        run: ./unixnu build userdata -D ../device --os macos-27 --ipsw "$IPSW_URL" --dry-run
+
+      - name: Build userdata-root.img
+        working-directory: UniXNU
+        run: |
+          ./unixnu build userdata -D ../device --os macos-27 --ipsw "$IPSW_URL"
+          IMG=$(find out -name userdata-root.img -print -quit)
+          echo "IMG=$IMG" >> "$GITHUB_ENV"
+          ls -lh "$(dirname "$IMG")"
+          cat "$(dirname "$IMG")/userdata-root.json"
+
+      - name: Convert to Android sparse and split (<2GiB parts)
+        working-directory: UniXNU
+        run: |
+          python3 scripts/make-android-sparse.py "$IMG" userdata-root.sparse.img
+          # sparse 已去掉全零块且脚本自带展开 SHA256 校验；删 raw 和组件缓存腾地方
+          rm -f "$IMG"
+          rm -rf out/ipsw
+          mkdir -p dist
+          split -b 1800m userdata-root.sparse.img dist/userdata-root.sparse.img.part-
+          cp "$(find out -name userdata-root.json -print -quit)" dist/
+          (cd dist && shasum -a 256 userdata-root.sparse.img.part-* userdata-root.json > SHA256SUMS.txt && cat SHA256SUMS.txt)
+          ls -lh dist
+          df -h /System/Volumes/Data || df -h /
+
+      - name: Upload parts to draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="userdata-root-${{ github.run_id }}"
+          gh release create "$TAG" --draft \
+            --title "userdata-root (run ${{ github.run_id }})" \
+            --notes "Split Android-sparse userdata-root.img for sheng dual-boot. Rejoin parts in order, verify SHA256SUMS.txt, then DELETE this draft release." \
+            UniXNU/dist/*
+          echo "Draft release: $TAG (download parts, rejoin, verify, then delete it)"
