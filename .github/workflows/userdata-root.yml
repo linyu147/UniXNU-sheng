@@ -103,6 +103,7 @@ jobs:
       - name: Upload parts to draft release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
         run: |
           TAG="userdata-root-${{ github.run_id }}"
           gh release create "$TAG" --draft \
