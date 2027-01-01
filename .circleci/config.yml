@@ -75,7 +75,15 @@ jobs:
           name: tools
           command: |
             set -euo pipefail
-            set -x; eval "$(/opt/homebrew/bin/brew shellenv)"; brew --version; which brew; uname -m; sw_vers; brew tap blacktop/tap || true; brew install dtc llvm lld cmake mtools ninja bison pkgconf rustup unifdef zstd openssl@3 glslang; brew install blacktop/tap/ipsw || brew install ipsw
+            set -x
+            eval "$(/opt/homebrew/bin/brew shellenv)" || eval "$(brew shellenv)"
+            brew --version; which brew; uname -m; sw_vers
+            brew tap blacktop/tap || true
+            brew trust blacktop/tap || export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef zstd openssl@3 glslang
+            brew install blacktop/tap/ipsw || brew install ipsw
+            curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
+            export PATH="$HOME/.cargo/bin:$PATH"
             LLVM_PREFIX=$(brew --prefix llvm); LLD_PREFIX=$(brew --prefix lld); BISON_PREFIX=$(brew --prefix bison)
             echo "export PATH=$HOME/.cargo/bin:$BISON_PREFIX/bin:\$PATH" >> "$BASH_ENV"
             TOOLCHAIN_DIR="$(pwd)/uefi-toolchain"; mkdir -p "$TOOLCHAIN_DIR"
@@ -110,7 +118,7 @@ jobs:
       - run:
           name: collect artifacts
           command: |
-            set -euo pipefail
+            set -uo pipefail
             WORK=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
             mkdir -p artifacts/images artifacts/seed
             cp "$WORK"/boot/boot*.img artifacts/images/
