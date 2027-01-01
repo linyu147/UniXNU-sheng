@@ -80,7 +80,9 @@ jobs:
             brew --version; which brew; uname -m; sw_vers
             brew tap blacktop/tap || true
             brew trust blacktop/tap || export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
-            brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef zstd openssl@3 glslang
+            brew install dtc llvm lld cmake mtools ninja bison pkgconf unifdef zstd glslang
+            brew link --overwrite ca-certificates || true
+            brew install --overwrite openssl@3 || { brew link --overwrite ca-certificates openssl@3; brew install --overwrite openssl@3; }
             brew install blacktop/tap/ipsw || brew install ipsw
             curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --default-toolchain none
             export PATH="$HOME/.cargo/bin:$PATH"
