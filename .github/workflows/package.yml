@@ -178,6 +178,10 @@ jobs:
           ref: ${{ steps.refs.outputs.unixnu_ref }}
           path: UniXNU
           submodules: recursive
+      - name: bump ShengUfs for dual-boot unixnu partition
+        run: |
+          sed -i '' 's/31f953f472bc6c06a0483585583283a7fb3ff2ce/cff9525cb7e81c43ba59a12f349d50685634f02f/' UniXNU/components.toml
+          grep -A2 'id = "ShengUfs"' UniXNU/components.toml
       - uses: actions/checkout@v4
         with:
           repository: UniXNU/NativeMetal
