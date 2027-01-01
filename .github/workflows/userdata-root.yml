@@ -37,7 +37,7 @@ concurrency:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 360
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
@@ -61,7 +61,7 @@ jobs:
           FREE_GB=$(df -g /System/Volumes/Data 2>/dev/null | awk 'NR==2 {print $4}')
           echo "free GB: ${FREE_GB:-unknown}"
           # 峰值估算：组件缓存 aea+解密后 dmg 约 2x16GB + raw 16.4GiB + sparse，
-          # 需要 70GB 以上空闲；GitHub 文档只保证 14GB，实测 macos-26 约 100GB，
+          # 需要 70GB 以上空闲；GitHub 文档只保证 14GB，实测 macos-15 约 100GB，
           # 不够就删模拟器/Android SDK/多余 Xcode 腾地方（删的都是预装工具）。
           if [ -n "$FREE_GB" ] && [ "$FREE_GB" -lt 70 ]; then
             sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
