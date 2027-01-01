@@ -1,19 +1,13 @@
-# userdata-root.img 云端构建（小米平板 6S Pro / sheng 双系统）
-# 用法：把本文件放进 Fork 的 .github/workflows/userdata-root.yml，
-# 在 Actions 页手动 Run workflow。产物分卷上传到一个 draft release，
-# 下载拼回后请删除该 draft release（内含苹果系统镜像，不要公开）。
-#
-# 原理（已核查官方代码，UniXNU 固定提交 114d5fa7）：
-# - 官方 package workflow 不产出 userdata-root.img，必须单独构建。
-# - ./unixnu build userdata 支持 --ipsw 传 https URL：只用 HTTP range
-#   按需取 OS / Cryptex1,SystemOS / Cryptex1,AppOS 三个组件，
-#   不下载 27.2GB 全量 IPSW（scripts/unixnu/ipsw.py RangeFile）。
-# - OS 与 SystemOS 组件是 .dmg.aea，官方 decrypt_aea() 在非 macOS 上
-#   直接报错，必须用 macOS /usr/bin/aea + blacktop ipsw 工具取钥匙，
-#   所以只能跑 macos runner，Linux/Windows 都不行。
-# - 产物 raw 约 16.4GiB，转 Android sparse 后分卷（每卷 <2GiB，
-#   GitHub Release 单文件上限），draft release 无总大小限制且不公开；
-#   不用 artifact 是因为免费账号 artifact 存储额度只有 500MB。
+# userdata-root.img with the three .vroot hash tables (sheng dual-boot).
+# Pass 1 builds the plain root image; the OS/SystemOS/App windows are then
+# hashed block by block (4096-byte blocks, SHA-256 each) and every table is
+# verified against device/scripts/policies/macos-27.3-26C5035r/<window>/
+# (verification.json + the signed manifest.header.bin). Pass 2 rebuilds with
+# --object OS.vroot/SystemOS.vroot/App.vroot and hard-checks
+# image_bytes == 17603493888. Only a ~130MB delta (new SHNGROOT manifest
+# block + the three tables + offsets) is uploaded to a draft release, for
+# dd-ing onto the already-flashed unixnu partition. Delete the draft after
+# downloading.
 name: userdata-root
 
 on:
@@ -29,7 +23,7 @@ on:
         default: "114d5fa7cfd0a8108a5c40e95dea0fd6c6aa1197"
 
 permissions:
-  contents: write   # 创建 draft release 上传分卷；不需要时改回 read 并删掉上传步骤
+  contents: write
 
 concurrency:
   group: userdata-root-${{ github.ref }}
@@ -42,6 +36,8 @@ jobs:
     env:
       HOMEBREW_NO_AUTO_UPDATE: 1
       IPSW_URL: ${{ inputs.ipsw_url }}
+      EXPECTED_IMAGE_BYTES: "17603493888"
+      POLICIES: device/scripts/policies/macos-27.3-26C5035r
     steps:
       - name: Checkout device repo (this fork)
         uses: actions/checkout@v4
@@ -60,54 +56,173 @@ jobs:
           df -h /System/Volumes/Data || df -h /
           FREE_GB=$(df -g /System/Volumes/Data 2>/dev/null | awk 'NR==2 {print $4}')
           echo "free GB: ${FREE_GB:-unknown}"
-          # 峰值估算：组件缓存 aea+解密后 dmg 约 2x16GB + raw 16.4GiB + sparse，
-          # 需要 70GB 以上空闲；GitHub 文档只保证 14GB，实测 macos-15 约 100GB，
-          # 不够就删模拟器/Android SDK/多余 Xcode 腾地方（删的都是预装工具）。
           if [ -n "$FREE_GB" ] && [ "$FREE_GB" -lt 70 ]; then
             sudo rm -rf /Library/Developer/CoreSimulator/Profiles/Runtimes/* \
                         ~/Library/Android /usr/local/lib/android || true
-            ls /Applications | grep -i xcode || true
             df -h /System/Volumes/Data || df -h /
           fi
 
       - name: Install ipsw tool (AEA key fetch)
-        run: brew install blacktop/tap/ipsw
+        run: |
+          brew tap blacktop/tap || true
+          brew trust blacktop/tap || export HOMEBREW_NO_REQUIRE_TAP_TRUST=1
+          brew install blacktop/tap/ipsw
 
       - name: Dry run (range-fetch manifest only, check sizes and pins)
         working-directory: UniXNU
         run: ./unixnu build userdata -D ../device --os macos-27 --ipsw "$IPSW_URL" --dry-run
 
-      - name: Build userdata-root.img
+      - name: Pass 1 - build plain userdata-root.img
         working-directory: UniXNU
         run: |
           ./unixnu build userdata -D ../device --os macos-27 --ipsw "$IPSW_URL"
           IMG=$(find out -name userdata-root.img -print -quit)
+          test -n "$IMG"
           echo "IMG=$IMG" >> "$GITHUB_ENV"
           ls -lh "$(dirname "$IMG")"
           cat "$(dirname "$IMG")/userdata-root.json"
+          cp "$(dirname "$IMG")/userdata-root.json" "$GITHUB_WORKSPACE/first-pass.json"
 
-      - name: Convert to Android sparse and split (<2GiB parts)
-        working-directory: UniXNU
+      - name: Compute and verify the three vroot tables
         run: |
-          python3 scripts/make-android-sparse.py "$IMG" userdata-root.sparse.img
-          # sparse 已去掉全零块且脚本自带展开 SHA256 校验；删 raw 和组件缓存腾地方
-          rm -f "$IMG"
-          rm -rf out/ipsw
-          mkdir -p dist
-          split -b 1800m userdata-root.sparse.img dist/userdata-root.sparse.img.part-
-          cp "$(find out -name userdata-root.json -print -quit)" dist/
-          (cd dist && shasum -a 256 userdata-root.sparse.img.part-* userdata-root.json > SHA256SUMS.txt && cat SHA256SUMS.txt)
-          ls -lh dist
+          python3 - <<'PY'
+          import hashlib, json, struct
+          from pathlib import Path
+
+          ws = Path.cwd()
+          report = json.loads((ws / 'first-pass.json').read_text())
+          img = ws / 'UniXNU' / __import__('os').environ['IMG']
+          policies = ws / 'device/scripts/policies/macos-27.3-26C5035r'
+          out = ws / 'vroot'
+          out.mkdir(exist_ok=True)
+          windows = {w['name']: w for w in report['windows']}
+          assert set(windows) == {'OS', 'SystemOS', 'App'}, windows.keys()
+          for name in ('OS', 'SystemOS', 'App'):
+              w = windows[name]
+              ver = json.loads((policies / name / 'verification.json').read_text())
+              header = (policies / name / 'manifest.header.bin').read_bytes()
+              assert len(header) == 544 and header[:8] == b'VROOT01\0', name
+              h_bytes, h_blocks = struct.unpack_from('<QQ', header, 24)
+              assert w['size'] == ver['image_bytes'] == h_bytes, (name, w['size'], ver['image_bytes'], h_bytes)
+              assert w['sha256'] == ver['image_sha256'] == header[56:88].hex(), name
+              blocks = ver['blocks_verified']
+              assert blocks == h_blocks == (w['size'] + 4095) // 4096, (name, blocks, h_blocks)
+              table_path = out / f'{name}.vroot'
+              whole = hashlib.sha256()
+              table_hash = hashlib.sha256()
+              done = 0
+              with img.open('rb', buffering=0) as src, table_path.open('wb') as dst:
+                  src.seek(w['offset'])
+                  while done < w['size']:
+                      chunk = src.read(min(8 << 20, w['size'] - done))
+                      assert chunk, f'{name}: short read at {done}'
+                      whole.update(chunk)
+                      view = memoryview(chunk)
+                      for i in range(0, len(chunk), 4096):
+                          block = view[i:i + 4096]
+                          if len(block) < 4096:
+                              block = bytes(block) + bytes(4096 - len(block))
+                          digest = hashlib.sha256(block).digest()
+                          dst.write(digest)
+                          table_hash.update(digest)
+                      done += len(chunk)
+              assert whole.hexdigest() == ver['image_sha256'], f'{name}: window sha256 mismatch'
+              assert table_path.stat().st_size == blocks * 32, name
+              assert table_hash.hexdigest() == header[88:120].hex(), \
+                  f'{name}: table sha256 {table_hash.hexdigest()} != signed header {header[88:120].hex()}'
+              print(f'{name}: {blocks} blocks, table {table_path.stat().st_size} bytes, '
+                    f'sha256 {table_hash.hexdigest()} OK')
+          print('ALL THREE VROOT TABLES VERIFIED')
+          PY
+          ls -lh vroot
+          # Free the pass-1 image before pass 2; the IPSW cache is reused.
+          rm -f "UniXNU/$IMG"
           df -h /System/Volumes/Data || df -h /
 
-      - name: Upload parts to draft release
+      - name: Pass 2 - rebuild with vroot objects, hard-check image_bytes
+        working-directory: UniXNU
+        run: |
+          ./unixnu build userdata -D ../device --os macos-27 --ipsw "$IPSW_URL" \
+            --object "OS.vroot=$GITHUB_WORKSPACE/vroot/OS.vroot" \
+            --object "SystemOS.vroot=$GITHUB_WORKSPACE/vroot/SystemOS.vroot" \
+            --object "App.vroot=$GITHUB_WORKSPACE/vroot/App.vroot"
+          IMG=$(find out -name userdata-root.img -print -quit)
+          test -n "$IMG"
+          echo "IMG2=$IMG" >> "$GITHUB_ENV"
+          cat "$(dirname "$IMG")/userdata-root.json"
+          python3 - "$IMG" <<'PY'
+          import hashlib, json, os, sys
+          from pathlib import Path
+          img = Path(sys.argv[1])
+          report = json.loads((img.parent / 'userdata-root.json').read_text())
+          expected = int(os.environ['EXPECTED_IMAGE_BYTES'])
+          assert report['image_bytes'] == expected, (report['image_bytes'], expected)
+          assert img.stat().st_size == expected, (img.stat().st_size, expected)
+          objects = {o['name']: o for o in report['objects']}
+          assert set(objects) == {'OS.vroot', 'SystemOS.vroot', 'App.vroot'}, objects.keys()
+          for name, o in objects.items():
+              table = Path(os.environ['GITHUB_WORKSPACE']) / 'vroot' / name
+              assert o['size'] == table.stat().st_size, name
+              assert o['sha256'] == hashlib.sha256(table.read_bytes()).hexdigest(), name
+              print(f"{name}: offset {o['offset']} size {o['size']} sha256 {o['sha256']} OK")
+          print(f"IMAGE_BYTES HARD CHECK OK: {expected}")
+          PY
+
+      - name: Build delta package (manifest block + tables + offsets)
+        run: |
+          python3 - <<'PY'
+          import hashlib, json, os
+          from pathlib import Path
+          ws = Path.cwd()
+          img = ws / 'UniXNU' / os.environ['IMG2']
+          report = json.loads((img.parent / 'userdata-root.json').read_text())
+          assert report['image_bytes'] == int(os.environ['EXPECTED_IMAGE_BYTES'])
+          delta = ws / 'delta'
+          delta.mkdir(exist_ok=True)
+          with img.open('rb') as src:
+              manifest = src.read(4096)
+          assert manifest[:8] == b'SHNGROOT'
+          assert hashlib.sha256(manifest).hexdigest() == report['manifest_sha256']
+          (delta / 'manifest.bin').write_bytes(manifest)
+          lines = [
+              'userdata vroot delta for sheng dual-boot (already-flashed unixnu partition)',
+              f"image_bytes={report['image_bytes']}",
+              f"manifest_sha256={report['manifest_sha256']}",
+              'Write each file at its byte offset into the unixnu partition, e.g.',
+              '  dd if=manifest.bin of=/dev/block/by-name/unixnu bs=4096 seek=0 conv=notrunc',
+              '  dd if=OS.vroot of=/dev/block/by-name/unixnu bs=4096 seek=<offset/4096> conv=notrunc',
+              'Verify SHA256SUMS.txt first. Offsets:',
+              'manifest.bin offset=0 size=4096',
+          ]
+          for o in report['objects']:
+              src = ws / 'vroot' / o['name']
+              data = src.read_bytes()
+              assert hashlib.sha256(data).hexdigest() == o['sha256']
+              (delta / o['name']).write_bytes(data)
+              lines.append(f"{o['name']} offset={o['offset']} size={o['size']} "
+                           f"seek4096={o['offset'] // 4096} sha256={o['sha256']}")
+          (delta / 'userdata-root.json').write_text(json.dumps(report, indent=2) + '\n')
+          (delta / 'first-pass.json').write_text((ws / 'first-pass.json').read_text())
+          (delta / 'README-delta.txt').write_text('\n'.join(lines) + '\n')
+          sums = []
+          for p in sorted(delta.iterdir()):
+              sums.append(f"{hashlib.sha256(p.read_bytes()).hexdigest()}  {p.name}")
+          (delta / 'SHA256SUMS.txt').write_text('\n'.join(sums) + '\n')
+          print('\n'.join(lines))
+          PY
+          tar -cf userdata-vroot-delta.tar -C delta .
+          shasum -a 256 userdata-vroot-delta.tar > userdata-vroot-delta.tar.sha256
+          ls -lh userdata-vroot-delta.tar* delta
+          df -h /System/Volumes/Data || df -h /
+
+      - name: Upload delta to draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
         run: |
-          TAG="userdata-root-${{ github.run_id }}"
+          TAG="userdata-vroot-delta-${{ github.run_id }}"
           gh release create "$TAG" --draft \
-            --title "userdata-root (run ${{ github.run_id }})" \
-            --notes "Split Android-sparse userdata-root.img for sheng dual-boot. Rejoin parts in order, verify SHA256SUMS.txt, then DELETE this draft release." \
-            UniXNU/dist/*
-          echo "Draft release: $TAG (download parts, rejoin, verify, then delete it)"
+            --title "userdata vroot delta (run ${{ github.run_id }})" \
+            --notes "Delta for the already-flashed sheng unixnu partition: new SHNGROOT manifest block + OS/SystemOS/App .vroot tables with byte offsets (README-delta.txt). image_bytes hard-checked = 17603493888. Verify SHA256, apply, then DELETE this draft release." \
+            userdata-vroot-delta.tar userdata-vroot-delta.tar.sha256
+          echo "Draft release: $TAG (download, verify, apply, then delete it)"
