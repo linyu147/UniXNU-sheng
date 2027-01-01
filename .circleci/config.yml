@@ -17,7 +17,7 @@ jobs:
           command: |
             set -euo pipefail
             git -C device submodule update --init --recursive
-            eval "$(python3 - device/configs/companion-pins.toml <<'PY'
+            eval "$(python3 - device/configs/companion-pins.toml \<<'PY'
             import re, shlex, sys
             from pathlib import Path
             text = Path(sys.argv[1]).read_text(encoding='utf-8')
